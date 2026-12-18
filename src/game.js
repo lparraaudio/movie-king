@@ -1,0 +1,1233 @@
+// Movie King — lógica del juego (clon adaptado de la plataforma de Music King v20261217-8).
+// Sin dependencias de Node: la aleatoriedad usa crypto.getRandomValues (Web Crypto,
+// disponible en Cloudflare Workers). El estado de UNA sala vive en su Durable Object;
+// estas funciones operan sobre el objeto `room` en memoria de ese objeto.
+//
+// Modos: "judge" (con juez), "nojudge" (entre dos, sin robo, -1 si aprietas y no
+// aciertas nada) y "solo" (individual, con dos variantes: "timed" — la partida
+// dura 120 s en total; los retos salen uno tras otro con exposición máx. de
+// 10 s y opción múltiple calificada por el servidor; al llegar a cero la
+// partida termina — si hay un quiz abierto se puede terminar de responder y
+// cuenta —; ya NO hay meta de 20 en esta variante — y "marathon" — Quiz
+// Maratón: quiz puro sin reloj total ni claqueta; cada pregunta trae su material
+// y sus 4 opciones de inmediato, una sola respuesta por pregunta, 3 vidas:
+// cada error o timeout de 10 s cuesta una, a la tercera se acaba).
+//
+// Batalla (modos de duelo): serie al mejor de 5 películas — gana quien gane 3
+// películas; cada película la gana quien sume más partes (con robos incluidos);
+// película empatada no cuenta para nadie pero consume una de las 5; si tras 5
+// van empatados en películas, hay desempate con películas extra hasta que
+// alguien gane una.
+//
+// Nivel único (decisión de Luis, 2026-12-16): YA NO hay niveles de dificultad.
+// El pool es siempre el catálogo completo (las 118 películas verificadas).
+//
+// Sin balance de idiomas: el catálogo de Movie King es casi todo en inglés
+// (117 en / 1 es — Roma), así que el sorteo es uniforme sobre las películas
+// que aún no salen en la partida (sin repeticiones hasta agotar el pool).
+//
+// Récords del modo solo: game.js no conoce el Durable Object global de récords;
+// deja eventos en room.outbox ({type:"streak"|"game", ...}) y el DO de la sala los
+// reenvía tras cada acción (ver index.js).
+import MOVIES from "./movies.js";
+
+export const WIN_POINTS = 20;
+export const BATTLE_MOVIES = 5; // serie al mejor de 5
+export const BATTLE_WINS_NEEDED = 3;
+// Las partes que se preguntan y puntúan EN LOS DUELOS: título, protagonista
+// y DÉCADA — 1 punto cada una, primero en llegar a 20. OJO: en Music King la
+// década se quitó porque SUS datos estaban mal; en Movie King la década SÍ va
+// (decisión de Luis, 2026-12-16) porque sale de los datasets de IMDb (dato
+// duro). En el quiz en solitario hay además dos partes extra que solo viven
+// ahí: "director" y "trivia" (Datos y chisme).
+export const PARTS = ["title", "artist", "decade"];
+export const SOLO_EXPOSURE_MS = 10000; // el reto de 10 s lo aplica el cliente
+export const SOLO_GAME_MS = 120000; // la partida individual (timed) dura 2 minutos en total
+export const MARATHON_LIVES = 3; // vidas del Quiz Maratón
+// Versión del servidor (handshake anti-caché): se expone en CADA estado
+// (publicState) y en el salón de récords (/api/records). El cliente la
+// compara con su CLIENT_VERSION: si difieren, el teléfono trae un cliente
+// viejo en caché (el patrón de fallos de Luis del 2026-12-17: audio, salón
+// y atorón eran de un cliente que nunca recibió las correcciones) y la app
+// se recarga sola UNA vez a la URL con ?v= nuevo. DEBE coincidir con el
+// CLIENT_VERSION de public/app.js y con los ?v= de public/index.html.
+export const SERVER_VERSION = "v20261217-8";
+
+// Preguntas del quiz del modo solo (timed) según la categoría del reto:
+// Escucha pregunta título, protagonista y década; Frase solo el título;
+// Foto una sola según la variante servida (actor -> protagonista; póster o
+// escena -> título); Datos y chisme una sola al azar entre protagonista en
+// texto, director y la trivia curada de la película (ver startRound).
+export function soloPartsFor(category, round) {
+  if (category === "frase") return ["title"];
+  if (category === "foto") return [round && round.fotoVariant === "scene" ? "title" : "artist"];
+  if (category === "datos") return [round && round.datosPart ? round.datosPart : "trivia"];
+  return ["title", "artist", "decade"];
+}
+
+// Las 9 familias de pregunta del quiz (por película): escucha->título,
+// escucha->protagonista, escucha->década, frase->título, foto actor->actor,
+// foto póster/escena->título, protagonista en texto, director y trivia.
+// El Maratón sortea una familia al azar en cada pregunta (ver startQuestion).
+export const QUIZ_FAMILIES = [
+  { category: "escucha", part: "title" },
+  { category: "escucha", part: "artist" },
+  { category: "escucha", part: "decade" },
+  { category: "frase", part: "title" },
+  { category: "foto", part: "artist", fotoVariant: "actor" },
+  { category: "foto", part: "title", fotoVariant: "scene" },
+  { category: "texto", part: "artist" },
+  { category: "texto", part: "director" },
+  { category: "datos", part: "trivia" },
+];
+
+const CATEGORIES = ["escucha", "frase", "foto", "datos"];
+
+// ---------- aleatoriedad (Web Crypto) ----------
+
+// Entero uniforme en [0, n) con rechazo para evitar sesgo de módulo.
+export function randomInt(n) {
+  if (!Number.isInteger(n) || n <= 0) throw new Error("randomInt: n inválido");
+  const limit = Math.floor(0x100000000 / n) * n;
+  const buf = new Uint32Array(1);
+  let x;
+  do {
+    crypto.getRandomValues(buf);
+    x = buf[0];
+  } while (x >= limit);
+  return x % n;
+}
+
+function shuffle(arr) {
+  const a = [...arr];
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = randomInt(i + 1);
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+
+export const CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ"; // sin letras ambiguas (igual que el original)
+export function makeCode() {
+  let c = "";
+  for (let i = 0; i < 4; i++) c += CODE_ALPHABET[randomInt(CODE_ALPHABET.length)];
+  return c;
+}
+
+// Mismo formato que el original: 12 bytes aleatorios en hex (24 caracteres).
+export function makeToken() {
+  const bytes = new Uint8Array(12);
+  crypto.getRandomValues(bytes);
+  return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+export function err(msg) {
+  const e = new Error(msg);
+  e.clientError = true;
+  return e;
+}
+
+// ---------- sala ----------
+
+export function newRoom(code, judgeCode, hostToken) {
+  return {
+    code,
+    judgeCode,
+    hostToken,
+    judgeToken: null,
+    players: [], // {id, name, token, points}
+    phase: "lobby", // lobby | playing | finished
+    mode: "judge", // judge | nojudge | solo
+    variant: "timed", // solo: "timed" (2 minutos) | "marathon" (Quiz Maratón, 3 vidas)
+    kingId: null,
+    challengerId: null,
+    queue: [], // ids en la banca, en orden
+    duel: null, // {songIndex, songsWon:{id:n}, tiebreak, duelPoints:{id:pts}}
+    solo: null, // {songIndex} en modo solo timed
+    marathon: null, // {questionIndex, lives} en el Quiz Maratón
+    soloDurationMs: null, // duración total de la partida solo timed (def. SOLO_GAME_MS)
+    soloStats: {}, // id -> {name, streak, correctTotal, attempted} en modo solo
+    startedAt: null, // cuándo empezó la partida (¡A jugar!)
+    finishedAt: null,
+    elapsedMs: null, // tiempo total al terminar
+    newRecords: null, // récords implantados en esta partida (los llena el DO de la sala)
+    outbox: [], // eventos de récords pendientes de reenviar al salón global
+    usedSongIds: [],
+    seedExclude: [], // películas de la partida inmediata anterior (nota 9): no se sirven hasta agotar el resto
+    round: null,
+    winnerId: null,
+    announcement: "",
+    nextPlayerId: 1,
+  };
+}
+
+function getPlayer(room, id) {
+  return room.players.find((p) => p.id === id) || null;
+}
+
+function songPool() {
+  return MOVIES; // nivel único: siempre el catálogo completo
+}
+
+function pickSong(room) {
+  const pool = songPool();
+  const poolIds = new Set(pool.map((s) => s.id));
+  const seed = room.seedExclude || [];
+  // Nota 9 (no repetición percibida): dentro de la partida ninguna película se
+  // repite hasta agotar el catálogo, y las de la partida inmediata anterior
+  // (seedExclude) se sirven solo cuando ya no queda otra cosa: primero se
+  // libera la semilla (lo más viejo) y al final se recicla lo ya jugado aquí.
+  let free = pool.filter((s) => !room.usedSongIds.includes(s.id) && !seed.includes(s.id));
+  if (!free.length) free = pool.filter((s) => !room.usedSongIds.includes(s.id));
+  if (!free.length) {
+    // Se acabó el catálogo dentro de la partida: se recicla lo de ESTA partida
+    // (la semilla sigue excluida si el pool reciclado deja algo fuera de ella).
+    room.usedSongIds = room.usedSongIds.filter((id) => !poolIds.has(id));
+    free = pool.filter((s) => !seed.includes(s.id));
+    if (!free.length) free = pool;
+  }
+  const song = free[randomInt(free.length)];
+  room.usedSongIds.push(song.id);
+  return song;
+}
+
+function startRound(room) {
+  const idx = room.mode === "solo" ? room.solo.songIndex : room.duel.songIndex;
+  const category = CATEGORIES[idx % CATEGORIES.length];
+  const song = pickSong(room);
+  room.round = {
+    songId: song.id,
+    category,
+    // Foto tiene DOS variantes (Luis, 2026-12-16: «Las imagenes también
+    // pueden ser escenas de peliculas»): la foto del protagonista (pregunta
+    // el actor) o la segunda imagen — póster o escena — (pregunta el
+    // título). Se sortea en cada ronda de foto.
+    fotoVariant: category === "foto" ? (randomInt(2) === 0 ? "actor" : "scene") : null,
+    // Datos y chisme: la pregunta suelta de la ronda — protagonista en
+    // texto, director o la trivia curada — se sortea al abrir la ronda.
+    datosPart: category === "datos" ? ["artist", "director", "trivia"][randomInt(3)] : null,
+    stage: "open", // open | answer | rival | bench | done
+    answererId: null,
+    answererRole: null, // duel | rival | bench | solo
+    firstBuzzerId: null,
+    awarded: { title: null, artist: null, decade: null },
+    startedAt: Date.now(), // el cliente calcula con esto los 10 s del modo solo
+    options: null, // opción múltiple del modo solo (solo textos, solo las partes preguntadas)
+    correct: null, // respuestas correctas del modo solo (nunca salen de la sala)
+    quizParts: null, // partes que pregunta el quiz según la categoría (modo solo)
+  };
+  room.announcement = "";
+}
+
+function startDuel(room) {
+  room.duel = {
+    songIndex: 0,
+    songsWon: { [room.kingId]: 0, [room.challengerId]: 0 },
+    tiebreak: false,
+    duelPoints: { [room.kingId]: 0, [room.challengerId]: 0 },
+  };
+  startRound(room);
+}
+
+// Quién ganó LA película en curso: quien tenga más partes adjudicadas entre los
+// dos duelistas (las partes robadas por la banca no cuentan para ninguno).
+function songWinnerId(room) {
+  const counts = { [room.kingId]: 0, [room.challengerId]: 0 };
+  for (const part of PARTS) {
+    const w = room.round.awarded[part];
+    if (w === room.kingId || w === room.challengerId) counts[w]++;
+  }
+  if (counts[room.kingId] === counts[room.challengerId]) return null; // película empatada
+  return counts[room.kingId] > counts[room.challengerId] ? room.kingId : room.challengerId;
+}
+
+function finishPhase(room) {
+  room.phase = "finished";
+  room.finishedAt = Date.now();
+  room.elapsedMs = room.startedAt ? room.finishedAt - room.startedAt : null;
+  if (room.mode === "solo") {
+    if (room.variant === "marathon") reportMarathonGame(room);
+    else reportSoloGame(room);
+  }
+}
+
+function endBattle(room, winnerId) {
+  const loserId = winnerId === room.kingId ? room.challengerId : room.kingId;
+  room.queue.push(loserId); // el perdedor va al final de la cola
+  room.kingId = winnerId; // el ganador se queda en la silla
+  room.challengerId = room.queue.shift() || null;
+  if (room.challengerId == null) {
+    finishPhase(room);
+    return;
+  }
+  startDuel(room);
+}
+
+function endSong(room) {
+  if (room.phase !== "playing") return;
+  if (room.mode === "solo") {
+    room.solo.songIndex++;
+    startRound(room);
+    return;
+  }
+  // Batalla: se anota la película y se decide si la batalla terminó.
+  const winner = songWinnerId(room);
+  if (winner) room.duel.songsWon[winner] = (room.duel.songsWon[winner] || 0) + 1;
+  const kw = room.duel.songsWon[room.kingId] || 0;
+  const cw = room.duel.songsWon[room.challengerId] || 0;
+  const played = room.duel.songIndex + 1;
+  if (kw >= BATTLE_WINS_NEEDED || cw >= BATTLE_WINS_NEEDED) {
+    return endBattle(room, kw > cw ? room.kingId : room.challengerId);
+  }
+  if (played >= BATTLE_MOVIES) {
+    if (kw !== cw) return endBattle(room, kw > cw ? room.kingId : room.challengerId);
+    room.duel.tiebreak = true; // empatados tras 5: películas extra hasta que alguien gane una
+  }
+  room.duel.songIndex++;
+  startRound(room);
+}
+
+function checkWin(room) {
+  const w = room.players.find((p) => p.points >= WIN_POINTS);
+  if (w) {
+    room.winnerId = w.id;
+    finishPhase(room);
+    return true;
+  }
+  return false;
+}
+
+// ---------- modo solo: estadísticas y eventos de récords ----------
+
+function soloStatsFor(room, p) {
+  if (!room.soloStats[p.id]) room.soloStats[p.id] = { name: p.name, streak: 0, correctTotal: 0, attempted: 0 };
+  return room.soloStats[p.id];
+}
+
+// ¿Ya se acabaron los 2 minutos de la partida individual (timed)?
+// El Maratón NO tiene reloj total: jamás «expira» por tiempo.
+export function soloTimeUp(room) {
+  return (
+    room.mode === "solo" &&
+    room.variant !== "marathon" &&
+    room.phase === "playing" &&
+    Boolean(room.startedAt) &&
+    Date.now() - room.startedAt >= (room.soloDurationMs || SOLO_GAME_MS)
+  );
+}
+
+// Finalización del timed SIN depender del cliente (nota 5): si el tiempo ya
+// se acabó y no hay un quiz abierto esperando confirmación, la partida se
+// cierra aquí mismo y los récords quedan en el outbox. La usa el Durable
+// Object al leer el estado y al sonar su alarma, para que una partida cuyo
+// jugador se fue, se congeló o cerró la pestaña IGUAL deje sus récords.
+// Con force=true (la alarma tras su gracia de 30 s) se cierra aunque el
+// quiz siga abierto: un cliente desaparecido no va a confirmar nunca.
+// Devuelve true si cerró la partida.
+export function finalizeSoloIfTimeUp(room, force = false) {
+  if (!soloTimeUp(room)) return false;
+  if (room.round && room.round.stage === "answer" && !force) return false; // quiz abierto: lo cierra su confirmación (o la alarma con gracia)
+  finishPhase(room);
+  return true;
+}
+
+// ---------- la muerte de la ronda NO depende del cliente (v20261217-6) ----------
+// Hasta la v5, una ronda «open» del solo timed solo moría si el cliente
+// anfitrión llamaba /api/closeSong (su checkSoloTimeout), y una ronda en
+// «answer» solo avanzaba si el jugador confirmaba desde su pantalla. Con un
+// cliente viejo, roto o sin la vista de jugador (la claqueta/el quiz del
+// anfitrión-jugador se pinta desde un fetch extra que puede fallar), la
+// ronda quedaba viva PARA SIEMPRE y «dejaba de haber juego» (Luis,
+// 2026-12-17: «desaparece el botón y deja de haber juego», capturas de las
+// salas HQSM y TCBQ). Estas dos expiraciones se evalúan EN EL SERVIDOR al
+// servir el estado (el Durable Object las corre en cada lectura, como la
+// finalización de la nota 5): cualquier cliente, por roto que esté, recibe
+// la ronda siguiente en su siguiente poll.
+export const SOLO_ANSWER_GRACE_MS = 30000; // el mismo plazo que la gracia de la alarma para un quiz abierto
+
+// Ronda «open» cuyo plazo de 10 s venció sin buzz: película muerta, con la
+// MISMA semántica que el closeSong del cliente (rompe la racha y avanza).
+export function expireSoloOpenRoundIfNeeded(room) {
+  if (!room || room.mode !== "solo" || room.variant === "marathon" || room.phase !== "playing" || !room.round) return false;
+  if (room.round.stage !== "open") return false;
+  if (soloTimeUp(room)) return false; // el fin del tiempo lo cierra finalizeSoloIfTimeUp, no esto
+  if (Date.now() - room.round.startedAt < SOLO_EXPOSURE_MS) return false;
+  for (const p of room.players) breakStreak(room, p);
+  room.round.stage = "done";
+  endSong(room);
+  return true;
+}
+
+// Ronda en «answer» cuyo quiz lleva más de la gracia sin confirmarse (el
+// jugador picó la claqueta y su pantalla perdió el panel, cerró la pestaña o
+// su cliente murió): se califica como un confirm TODO MAL — los intentos
+// cuentan, la racha se rompe, −1 punto sin piso y el anuncio de siempre —
+// y la partida sigue. Sin esto, la ronda no tenía NINGUNA salida hasta
+// que se acababan los 2 minutos y vencía la gracia de la alarma.
+export function expireSoloAnswerIfNeeded(room) {
+  if (!room || room.mode !== "solo" || room.variant === "marathon" || room.phase !== "playing" || !room.round) return false;
+  const r = room.round;
+  if (r.stage !== "answer") return false;
+  const since = r.answeredAt || r.startedAt;
+  if (Date.now() - since < SOLO_ANSWER_GRACE_MS) return false;
+  const answerer = getPlayer(room, r.answererId);
+  if (!answerer) { r.stage = "done"; endSong(room); return true; }
+  const st = soloStatsFor(room, answerer);
+  const parts = r.quizParts && r.quizParts.length ? r.quizParts : PARTS;
+  for (const part of parts) st.attempted++;
+  breakStreak(room, answerer);
+  answerer.points -= 1; // sin piso, igual que un confirm todo mal (nota 4)
+  const announcement = `¡${answerer.name} apretó y no supo! Pierde 1 punto.`;
+  if (soloTimeUp(room)) {
+    finishPhase(room);
+    room.announcement = announcement;
+    return true;
+  }
+  r.stage = "done";
+  endSong(room);
+  room.announcement = announcement;
+  return true;
+}
+
+// Romper la racha en curso: el valor alcanzado se ofrece como candidato a récord.
+function breakStreak(room, p) {
+  const st = soloStatsFor(room, p);
+  if (st.streak > 0) room.outbox.push({ type: "streak", name: p.name, value: st.streak });
+  st.streak = 0;
+}
+
+function reportSoloGame(room) {
+  for (const p of room.players) {
+    const st = room.soloStats[p.id];
+    if (!st) continue;
+    if (st.streak > 0) room.outbox.push({ type: "streak", name: p.name, value: st.streak });
+    // Récord vigente: más respuestas correctas en una partida (la de 2 minutos).
+    // El antiguo récord de "menor tiempo a 20" ya no se reporta ni se usa.
+    room.outbox.push({ type: "game", name: p.name, correctTotal: st.correctTotal });
+  }
+}
+
+// Cierre de un Quiz Maratón (se acabaron las 3 vidas): la racha compite en el
+// MISMO récord global de racha que el timed; los aciertos van a su PROPIO
+// récord del salón («más aciertos en un maratón»), separado del de la
+// partida de 2 minutos.
+function reportMarathonGame(room) {
+  for (const p of room.players) {
+    const st = room.soloStats[p.id];
+    if (!st) continue;
+    if (st.streak > 0) room.outbox.push({ type: "streak", name: p.name, value: st.streak });
+    room.outbox.push({ type: "marathonGame", name: p.name, correctTotal: st.correctTotal });
+  }
+}
+
+// Valores distintos, precomputados UNA vez al cargar el módulo. Sirven
+// para los distractores de la opción múltiple, que deben PARECERSE a la
+// respuesta correcta (decisión de Luis: distractores que hagan dudar).
+function distinct(get) {
+  return [...new Set(MOVIES.map(get))];
+}
+const TITLE_POOL = { all: distinct((s) => s.title) };
+const ARTIST_POOL = { all: distinct((s) => s.artist) };
+const DIRECTOR_POOL = { all: distinct((s) => s.director) };
+const DECADE_POOL = { all: distinct((s) => s.decade) };
+
+// Índices extra para distractores QUE HAGAN DUDAR (precomputados una vez).
+function indexBy(keyFn, get) {
+  const map = new Map();
+  for (const s of MOVIES) {
+    const k = keyFn(s);
+    if (!map.has(k)) map.set(k, []);
+    const v = get(s);
+    if (!map.get(k).includes(v)) map.get(k).push(v);
+  }
+  return map;
+}
+const TITLES_BY_DIRECTOR = indexBy((s) => s.director, (s) => s.title);
+const TITLES_BY_DECADE = indexBy((s) => s.decade, (s) => s.title);
+const TITLES_BY_ARTIST = indexBy((s) => s.artist, (s) => s.title);
+const ARTISTS_BY_DECADE = indexBy((s) => s.decade, (s) => s.artist);
+const ARTISTS_BY_DIRECTOR = indexBy((s) => s.director, (s) => s.artist);
+const DIRECTORS_BY_DECADE = indexBy((s) => s.decade, (s) => s.director);
+const DIRECTORS_BY_ARTIST = indexBy((s) => s.artist, (s) => s.director);
+
+// Acumula hasta 3 valores distintos del correcto recorriendo listas en orden
+// de preferencia (cada lista se baraja antes de tomar).
+function take3(correct, lists) {
+  const out = [];
+  for (const list of lists) {
+    for (const v of shuffle(list || [])) {
+      if (out.length >= 3) return out;
+      if (v !== correct && !out.includes(v)) out.push(v);
+    }
+  }
+  return out;
+}
+
+// Distractores de TÍTULO que hacen dudar: primero otras películas DEL MISMO
+// DIRECTOR; si no alcanzan, de la misma década; luego todo el catálogo.
+function pickTitleDistractors(song) {
+  return take3(song.title, [
+    TITLES_BY_DIRECTOR.get(song.director) || [],
+    TITLES_BY_DECADE.get(song.decade) || [],
+    TITLE_POOL.all,
+  ]);
+}
+
+// Distractores de PROTAGONISTA que hacen dudar: protagonistas de la misma
+// década, con bono a los de películas del mismo director; luego el resto
+// de esa década; luego todo el catálogo.
+const firstWord = (name) =>
+  String(name).toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").split(/\s+/)[0];
+function pickArtistDistractors(song) {
+  const sameDecade = ARTISTS_BY_DECADE.get(song.decade) || [];
+  const fw = firstWord(song.artist);
+  const similar = sameDecade.filter((a) => a !== song.artist && firstWord(a) === fw);
+  const restDecade = sameDecade.filter((a) => a !== song.artist && !similar.includes(a));
+  return take3(song.artist, [
+    ARTISTS_BY_DIRECTOR.get(song.director) || [],
+    similar,
+    restDecade,
+    ARTIST_POOL.all,
+  ]);
+}
+
+// Distractores de DIRECTOR: directores de la misma década primero (y, con
+// bono, los que dirigieron al mismo protagonista en otra película).
+function pickDirectorDistractors(song) {
+  return take3(song.director, [
+    DIRECTORS_BY_ARTIST.get(song.artist) || [],
+    DIRECTORS_BY_DECADE.get(song.decade) || [],
+    DIRECTOR_POOL.all,
+  ]);
+}
+
+// Distractores de DÉCADA: las demás décadas del catálogo, prefiriendo las
+// vecinas de la correcta (la duda real está entre décadas cercanas).
+function pickDecadeDistractors(song) {
+  const num = (d) => parseInt(String(d).replace(/\D/g, ""), 10);
+  const mine = num(song.decade);
+  const others = DECADE_POOL.all.filter((d) => d !== song.decade);
+  const near = others.filter((d) => Math.abs(num(d) - mine) === 10);
+  const rest = others.filter((d) => !near.includes(d));
+  return take3(song.decade, [near, rest]);
+}
+
+// Opción múltiple: solo se generan las partes que pregunta la categoría
+// (parts). 4 textos por parte (la correcta + 3 distractores que hacen
+// dudar), en orden revuelto, GENERADOS FRESCOS en cada aparición de la
+// película (nota 9: nada se cachea por película). La parte "trivia" usa los
+// distractores YA CURADOS del catálogo. Cuál es la correcta NO sale en
+// options.
+export function buildOptions(song, parts) {
+  const options = {};
+  const correct = {};
+  for (const part of parts) {
+    if (part === "title") {
+      correct.title = song.title;
+      options.title = shuffle([song.title, ...pickTitleDistractors(song)]);
+    } else if (part === "artist") {
+      correct.artist = song.artist;
+      options.artist = shuffle([song.artist, ...pickArtistDistractors(song)]);
+    } else if (part === "decade") {
+      correct.decade = song.decade;
+      options.decade = shuffle([song.decade, ...pickDecadeDistractors(song)]);
+    } else if (part === "director") {
+      correct.director = song.director;
+      options.director = shuffle([song.director, ...pickDirectorDistractors(song)]);
+    } else if (part === "trivia") {
+      correct.trivia = song.trivia.answer;
+      options.trivia = shuffle([song.trivia.answer, ...song.trivia.distractors]);
+    }
+  }
+  return { options, correct };
+}
+
+// La frase que se sirve en el reto Frase: la del catálogo, palabra por
+// palabra (con el título ya enmascarado donde el catálogo lo trae así).
+const quoteOf = (song) => song.quote;
+
+// ---------- estado sanitizado por rol ----------
+
+function playerStatus(room, p) {
+  if (room.phase === "lobby") return "lobby";
+  if (room.mode === "solo") return "solo";
+  if (p.id === room.kingId) return "king";
+  if (p.id === room.challengerId) return "challenger";
+  return "bench";
+}
+
+export function publicState(room, role, requester) {
+  const standings = [...room.players]
+    .sort((a, b) => b.points - a.points)
+    .map((p, i) => ({
+      place: i + 1,
+      id: p.id,
+      name: p.name,
+      points: p.points,
+      toWin: Math.max(0, WIN_POINTS - p.points),
+      status: playerStatus(room, p),
+    }));
+  const state = {
+    code: room.code,
+    serverVersion: SERVER_VERSION, // handshake anti-caché (ver la constante)
+    phase: room.phase,
+    mode: room.mode,
+    variant: room.variant || "timed",
+    standings,
+    playerCount: room.players.length,
+    kingId: room.kingId,
+    challengerId: room.challengerId,
+    queue: room.queue.map((id) => {
+      const p = getPlayer(room, id);
+      return p ? { id: p.id, name: p.name } : null;
+    }).filter(Boolean),
+    announcement: room.announcement,
+    winner: room.winnerId ? (getPlayer(room, room.winnerId) || {}).name || null : null,
+    startedAt: room.startedAt,
+    elapsedMs: room.phase === "finished" ? room.elapsedMs : null,
+    newRecords: room.phase === "finished" ? room.newRecords : null,
+    duel: room.duel
+      ? {
+          songNumber: room.duel.songIndex + 1,
+          songsWon: room.duel.songsWon,
+          tiebreak: room.duel.tiebreak,
+          duelPoints: room.duel.duelPoints,
+          kingName: (getPlayer(room, room.kingId) || {}).name || null,
+          challengerName: (getPlayer(room, room.challengerId) || {}).name || null,
+        }
+      : null,
+    solo: room.solo
+      ? {
+          songNumber: room.solo.songIndex + 1,
+          durationMs: room.soloDurationMs || SOLO_GAME_MS,
+          endsAt: room.startedAt ? room.startedAt + (room.soloDurationMs || SOLO_GAME_MS) : null,
+        }
+      : null,
+    marathon: room.marathon
+      ? {
+          questionNumber: room.marathon.questionIndex + 1,
+          lives: room.marathon.lives,
+        }
+      : null,
+    // Al terminar una partida solo, el cliente guarda los ids jugados para
+    // pasarlos como exclusión a la SIGUIENTE partida (nota 9): solo se
+    // exponen con la partida ya terminada, cuando ya no sirven para copiar.
+    playedSongIds: room.phase === "finished" && room.mode === "solo" ? [...room.usedSongIds] : null,
+    // Resultado final del modo solo: respuestas correctas de intentadas y puntos.
+    soloResult:
+      room.phase === "finished" && room.mode === "solo"
+        ? room.players.map((p) => {
+            const st = room.soloStats[p.id] || { correctTotal: 0, attempted: 0 };
+            return { id: p.id, name: p.name, correct: st.correctTotal, attempted: st.attempted, points: p.points };
+          })
+        : null,
+    round: null,
+  };
+  if (room.round && room.phase === "playing") {
+    const song = MOVIES.find((s) => s.id === room.round.songId);
+    const r = {
+      category: room.round.category,
+      stage: room.round.stage,
+      answererId: room.round.answererId,
+      // Quién ganó el buzz de esta ronda (v7): NO es secreto — todos ven
+      // quién apretó — y las vistas de jugador lo necesitan para pintarse
+      // verde (ganador) o rojo (los demás) y para saber quién trae el
+      // botón «Continuar» en la pausa de duelos.
+      firstBuzzerId: room.round.firstBuzzerId != null ? room.round.firstBuzzerId : null,
+      answererName: room.round.answererId ? (getPlayer(room, room.round.answererId) || {}).name || null : null,
+      awarded: room.round.awarded,
+      startedAt: room.round.startedAt,
+    };
+    if (room.round.category === "frase") r.lyric = quoteOf(song);
+    if (room.round.category === "foto") {
+      // Dos variantes: foto del protagonista o segunda imagen. Cuando la
+      // segunda imagen es un PÓSTER, sale marcada (sceneType) para que el
+      // cliente lo muestre con el título tapado: la respuesta viene impresa.
+      r.fotoVariant = room.round.fotoVariant || "actor";
+      r.photo = r.fotoVariant === "scene" ? song.photoScene : song.photo;
+      r.sceneType = r.fotoVariant === "scene" ? song.sceneType : null;
+    }
+    if (room.round.category === "texto") {
+      // Pregunta en texto puro (maratón): «¿Quién protagonizó X?» o
+      // «¿Quién dirigió X?» — el título SÍ se nombra aquí (no es la respuesta).
+      r.askTitle = song.title;
+    }
+    if (room.round.category === "datos") {
+      // Datos y chisme: la pregunta de la trivia curada se expone cuando la
+      // parte sorteada es la trivia; las de protagonista/director se
+      // componen en el cliente con el título (askTitle).
+      r.askTitle = song.title;
+      if (room.round.datosPart === "trivia") r.question = song.trivia.q;
+    }
+    // El audio solo lo reproduce la pantalla principal (anfitrión).
+    if (role === "host") r.previewUrl = song.previewUrl;
+    // Respuestas: SOLO al juez (modo con juez) — título, protagonista y
+    // década (las 3 partes del duelo).
+    if (role === "judge") {
+      r.answers = { title: song.title, artist: song.artist, decade: song.decade };
+    }
+    // Modo sin juez: tras el buzz, el OTRO duelista (confirmador) recibe las respuestas.
+    if (
+      room.mode === "nojudge" &&
+      role === "player" &&
+      requester &&
+      room.round.stage === "answer" &&
+      room.round.answererRole === "duel" &&
+      requester.id !== room.round.answererId &&
+      (requester.id === room.kingId || requester.id === room.challengerId)
+    ) {
+      r.confirmAnswers = { title: song.title, artist: song.artist, decade: song.decade };
+    }
+    // Modo solo timed: quien apretó la claqueta recibe las opciones (solo
+    // textos, sin ninguna marca de cuál es la correcta); el servidor
+    // califica al confirmar. Quiz Maratón: NO hay claqueta — la pregunta y sus
+    // opciones van de inmediato a quien juega, con la parte preguntada (ask).
+    if (room.mode === "solo" && role === "player" && requester && room.round.options) {
+      if (room.variant === "marathon") {
+        if (room.round.stage === "open" && requester.id === room.round.answererId) {
+          r.options = room.round.options;
+          r.ask = room.round.askPart || null;
+          r.family = room.round.family || null;
+        }
+      } else if (room.round.stage === "answer" && requester.id === room.round.answererId) {
+        r.options = room.round.options;
+      }
+    }
+    // Al cerrar la película se revelan las respuestas a todos.
+    if (room.round.stage === "done") {
+      r.answers = { title: song.title, artist: song.artist, decade: song.decade };
+    }
+    state.round = r;
+  }
+  if (role === "player" && requester) {
+    state.me = {
+      id: requester.id,
+      name: requester.name,
+      points: requester.points,
+      toWin: Math.max(0, WIN_POINTS - requester.points),
+      status: playerStatus(room, requester),
+    };
+  }
+  if (role === "host") state.judgeCode = room.judgeCode;
+  return state;
+}
+
+// ---------- autenticación ----------
+
+export function authPlayer(room, token) {
+  return room.players.find((p) => p.token === token) || null;
+}
+export function isHost(room, token) {
+  return Boolean(token) && token === room.hostToken;
+}
+export function isJudge(room, token) {
+  return Boolean(token) && Boolean(room.judgeToken) && token === room.judgeToken;
+}
+
+// ---------- acciones (misma API que server.js; `room` ya viene resuelto) ----------
+// En el original cada acción empezaba con findRoom(body.code) y lanzaba
+// "Sala no encontrada" si no existía; aquí eso lo garantiza el Durable Object
+// antes de llamar la acción, con el mismo mensaje y el mismo status (400).
+
+// Calificación del modo solo timed: la máquina califica las elecciones de
+// opción múltiple del propio respondedor, SOLO en las partes que la
+// categoría pregunta (Escucha: título y artista; Letra: título; Foto:
+// artista). +1 por acierto; 0 aciertos en la película = -1 SIN PISO: los
+// puntos pueden quedar negativos y fallar JAMÁS termina ni expulsa — la
+// partida solo acaba cuando se acaban los 2 minutos (nota 4; antes el
+// Math.max(0, …) se comía el −1 y la partida «se moría» al fallar con 0).
+// El conteo de récords es por respuesta. Si el minuto ya expiró con este
+// quiz abierto, se califica igual (cuenta) y la partida se cierra al
+// terminar: ya no hay meta de 20 en este modo. Al calificar, la ronda se
+// cierra y la siguiente abre EN LA MISMA OPERACIÓN (nota 3): el avance no
+// depende de ninguna llamada posterior del cliente.
+function confirmSolo(room, body) {
+  const r = room.round;
+  const answerer = authPlayer(room, body.token);
+  if (!answerer) throw err("No autorizado");
+  if (answerer.id !== r.answererId) throw err("Solo quien respondió puede confirmar sus respuestas");
+  const st = soloStatsFor(room, answerer);
+  const choices = body.choices || {};
+  const parts = r.quizParts && r.quizParts.length ? r.quizParts : PARTS;
+  // Marcado instantáneo (v8, nota de Luis: «que te marque si le atinaste
+  // o no»): el detalle de la calificación viaja en la RESPUESTA de este
+  // confirm — por parte: qué eligió el jugador, cuál era la correcta y si
+  // atinó — más las 4 opciones servidas de cada parte, para que el
+  // cliente pinte el quiz recién respondido (la elegida con ✓ verde o ✗
+  // roja, la correcta resaltada) y el flash «✅ ¡Correcto!» / «❌ Era: …».
+  // Antes de confirmar, el cliente jamás ve las correctas: este detalle
+  // solo existe tras calificar (requisito de Luis: el dato viene del
+  // servidor). Se captura ANTES de avanzar, porque endSong/finishPhase
+  // reemplazan la ronda.
+  const results = {};
+  const options = r.options ? { ...r.options } : null;
+  let scored = 0;
+  for (const part of parts) {
+    st.attempted++;
+    const ok = Boolean(r.correct) && choices[part] === r.correct[part];
+    results[part] = { chosen: choices[part] != null ? choices[part] : null, correct: r.correct ? r.correct[part] : null, ok };
+    if (ok) {
+      r.awarded[part] = answerer.id;
+      answerer.points++;
+      scored++;
+      st.streak++;
+      st.correctTotal++;
+    } else {
+      breakStreak(room, answerer); // una respuesta incorrecta rompe la racha
+    }
+  }
+  let announcement = "";
+  if (scored === 0) {
+    answerer.points -= 1; // SIN piso (nota 4): puede quedar en -1, -2…
+    announcement = `¡${answerer.name} apretó y no supo! Pierde 1 punto.`;
+  }
+  if (soloTimeUp(room)) {
+    // El quiz estaba abierto cuando expiró el minuto: cuenta, y se cierra.
+    finishPhase(room);
+    if (announcement) room.announcement = announcement;
+    return { confirmed: true, scored, penalty: scored === 0, finished: true, results, options };
+  }
+  r.stage = "done";
+  endSong(room);
+  if (announcement) room.announcement = announcement;
+  return { confirmed: true, scored, penalty: scored === 0, results, options };
+}
+
+// ---------- Quiz Maratón (nota 8, con su corrección) ----------
+// Quiz PURO, sin estructura de ronda de película: no hay claqueta ni buzz.
+// Cada pregunta es una unidad suelta: su material (audio/frase/foto/texto) y
+// sus 4 opciones van en pantalla DESDE que la pregunta abre (stage "open") y
+// el jugador solo toca una respuesta. Una pregunta = UNA parte, sorteada
+// entre las 9 familias del quiz. Acierto = +1
+// (y racha); error o timeout de 10 s = −1 vida; el salto técnico de audio
+// no cuesta vida ni racha. A la tercera vida perdida, el maratón termina.
+function startQuestion(room) {
+  // La familia de la pregunta se sortea entre las 9 del quiz (ver
+  // QUIZ_FAMILIES): escucha (título/protagonista/década), frase (título),
+  // foto (actor o póster/escena), texto (protagonista o director) y datos
+  // (trivia). Sin repetición de película dentro del maratón hasta agotar
+  // el catálogo (pickSong), y distractores frescos en cada aparición.
+  const fam = QUIZ_FAMILIES[randomInt(QUIZ_FAMILIES.length)];
+  const song = pickSong(room);
+  const built = buildOptions(song, [fam.part]);
+  const player = room.players[0];
+  room.round = {
+    songId: song.id,
+    category: fam.category,
+    family: fam.category + "-" + fam.part,
+    fotoVariant: fam.fotoVariant || null,
+    datosPart: fam.category === "datos" ? "trivia" : null,
+    stage: "open", // en el maratón "open" = pregunta viva esperando respuesta
+    answererId: player ? player.id : null,
+    answererRole: "marathon",
+    firstBuzzerId: null,
+    awarded: { title: null, artist: null, decade: null },
+    startedAt: Date.now(), // el cliente calcula con esto los 10 s por pregunta
+    options: built.options,
+    correct: built.correct,
+    quizParts: [fam.part],
+    askPart: fam.part,
+  };
+  room.announcement = "";
+}
+
+function loseMarathonLife(room, p, why) {
+  const st = soloStatsFor(room, p);
+  breakStreak(room, p); // un error (o el timeout) rompe la racha: se ofrece como candidata
+  room.marathon.lives -= 1;
+  const lives = room.marathon.lives;
+  if (lives <= 0) {
+    finishPhase(room);
+    room.announcement = why === "timeout" ? "⏰ Se acabó el tiempo. ¡Fin del maratón!" : "💔 ¡Fin del maratón!";
+    return { finished: true, lives: 0 };
+  }
+  room.marathon.questionIndex++;
+  startQuestion(room);
+  room.announcement =
+    why === "timeout"
+      ? `⏰ No respondiste a tiempo. Te quedan ${lives} vida${lives === 1 ? "" : "s"}.`
+      : `💔 ¡${p.name} falló! Te quedan ${lives} vida${lives === 1 ? "" : "s"}.`;
+  return { finished: false, lives };
+}
+
+// Ids de canciones a excluir al arrancar una partida solo (nota 9): los de
+// la partida inmediata anterior del mismo jugador, que el cliente guarda y
+// pasa al empezar. Se validan contra el catálogo y se acotan.
+function sanitizeExcludeIds(list) {
+  if (!Array.isArray(list)) return [];
+  const valid = new Set(MOVIES.map((s) => s.id));
+  const out = [];
+  for (const id of list) {
+    if (Number.isInteger(id) && valid.has(id) && !out.includes(id)) out.push(id);
+    if (out.length >= 2000) break;
+  }
+  return out;
+}
+
+export const actions = {
+  join(room, body) {
+    const name = String(body.name || "").trim();
+    if (!name) throw err("Falta el nombre");
+    if (room.phase === "finished") throw err("La partida ya terminó");
+    const p = { id: room.nextPlayerId++, name, token: makeToken(), points: 0 };
+    room.players.push(p);
+    if (room.phase === "playing" && room.mode !== "solo") room.queue.push(p.id); // entra al final de la cola
+    return { playerId: p.id, token: p.token, code: room.code };
+  },
+
+  hostJoin(room, body) {
+    if (!isHost(room, body.hostToken)) throw err("No autorizado");
+    const name = String(body.name || "").trim();
+    if (!name) throw err("Falta el nombre");
+    const p = { id: room.nextPlayerId++, name, token: makeToken(), points: 0 };
+    room.players.push(p);
+    if (room.phase === "playing" && room.mode !== "solo") room.queue.push(p.id);
+    return { playerId: p.id, token: p.token, code: room.code };
+  },
+
+  judgeJoin(room, body) {
+    if (String(body.judgeCode || "").toUpperCase().trim() !== room.judgeCode) throw err("Código de juez incorrecto");
+    if (!room.judgeToken) room.judgeToken = makeToken();
+    return { judgeToken: room.judgeToken, code: room.code };
+  },
+
+  setMode(room, body) {
+    if (!isHost(room, body.hostToken)) throw err("No autorizado");
+    if (body.mode !== "judge" && body.mode !== "nojudge" && body.mode !== "solo") throw err("Modo inválido");
+    room.mode = body.mode;
+    return { mode: room.mode };
+  },
+
+  // «Volver a intentarlo» de la pantalla final (solo el anfitrión, solo con la
+  // partida terminada). Se conserva la sala entera — jugadores con sus tokens,
+  // modo y juez — y se limpia únicamente lo de la partida que acabó:
+  // - Individual: la partida nueva arranca de inmediato (misma duración),
+  //   sin pasar por el lobby.
+  // - Duelos (con/sin juez): la sala vuelve al lobby con puntos en cero,
+  //   lista para otro sorteo con «¡A jugar!».
+  playAgain(room, body) {
+    if (!isHost(room, body.hostToken)) throw err("No autorizado");
+    if (room.phase !== "finished") throw err("La partida todavía no termina");
+    for (const p of room.players) p.points = 0;
+    room.kingId = null;
+    room.challengerId = null;
+    room.queue = [];
+    room.duel = null;
+    room.solo = null;
+    room.marathon = null;
+    room.soloStats = {};
+    room.startedAt = null;
+    room.finishedAt = null;
+    room.elapsedMs = null;
+    room.newRecords = null;
+    room.outbox = [];
+    // Nota 9: las canciones de la partida que acaba de terminar se vuelven
+    // la semilla de exclusión de la nueva (no se repiten hasta agotar el
+    // resto del catálogo).
+    room.seedExclude = [...room.usedSongIds];
+    room.usedSongIds = [];
+    room.round = null;
+    room.winnerId = null;
+    room.announcement = "";
+    if (room.mode === "solo") {
+      if (room.players.length < 1) throw err("Se necesita al menos 1 jugador");
+      room.startedAt = Date.now();
+      for (const p of room.players) soloStatsFor(room, p);
+      room.phase = "playing";
+      if (room.variant === "marathon") {
+        // «Volver a intentarlo» del maratón: otro maratón, 3 vidas nuevas.
+        room.marathon = { questionIndex: 0, lives: MARATHON_LIVES };
+        room.solo = null;
+        startQuestion(room);
+        return { restarted: true, phase: room.phase };
+      }
+      // durationMs solo lo inyectan las pruebas, igual que en start; si no
+      // viene, se conserva la duración de la partida que terminó (120 s real).
+      const d = Number(body.durationMs);
+      room.soloDurationMs = Number.isFinite(d) && d >= 1000 && d <= SOLO_GAME_MS ? Math.floor(d) : room.soloDurationMs || SOLO_GAME_MS;
+      room.solo = { songIndex: 0 };
+      startRound(room);
+      return { restarted: true, phase: room.phase };
+    }
+    room.phase = "lobby";
+    return { restarted: true, phase: room.phase };
+  },
+
+  start(room, body) {
+    if (!isHost(room, body.hostToken)) throw err("No autorizado");
+    if (room.phase !== "lobby") throw err("La partida ya empezó");
+    room.newRecords = null;
+    room.outbox = [];
+    if (room.mode === "solo") {
+      if (room.players.length < 1) throw err("Se necesita al menos 1 jugador");
+      room.startedAt = Date.now();
+      // Variante del Individual: "timed" (2 minutos) o "marathon" (Quiz
+      // Maratón). La elige la previa con sus dos botones grandes; el lobby
+      // del anfitrión arranca siempre el timed.
+      room.variant = body.variant === "marathon" ? "marathon" : "timed";
+      // Nota 9: el cliente puede pasar los ids de su partida inmediata
+      // anterior para no repetirlos en esta.
+      room.seedExclude = sanitizeExcludeIds(body.excludeIds);
+      room.usedSongIds = [];
+      room.soloStats = {};
+      for (const p of room.players) soloStatsFor(room, p);
+      room.phase = "playing";
+      if (room.variant === "marathon") {
+        room.marathon = { questionIndex: 0, lives: MARATHON_LIVES };
+        room.solo = null;
+        room.soloDurationMs = null;
+        startQuestion(room);
+        return { started: true };
+      }
+      // Duración total de la partida: 120 s. durationMs solo lo inyectan las
+      // pruebas (1 s..120 s) para simular la expiración sin esperar 2 minutos;
+      // el cliente de producción nunca lo manda y manda el valor real.
+      const d = Number(body.durationMs);
+      room.soloDurationMs = Number.isFinite(d) && d >= 1000 && d <= SOLO_GAME_MS ? Math.floor(d) : SOLO_GAME_MS;
+      room.solo = { songIndex: 0 };
+      startRound(room);
+      return { started: true };
+    }
+    if (room.players.length < 2) throw err("Se necesitan al menos 2 jugadores");
+    room.startedAt = Date.now();
+    // Sorteo aleatorio frente a todos.
+    const order = [...room.players];
+    for (let i = order.length - 1; i > 0; i--) {
+      const j = randomInt(i + 1);
+      [order[i], order[j]] = [order[j], order[i]];
+    }
+    room.kingId = order[0].id;
+    room.challengerId = order[1].id;
+    room.queue = order.slice(2).map((p) => p.id);
+    room.phase = "playing";
+    startDuel(room);
+    return { started: true };
+  },
+
+  buzz(room, body) {
+    const p = authPlayer(room, body.token);
+    if (!p) throw err("No autorizado");
+    if (room.phase !== "playing" || !room.round) throw err("No hay película en curso");
+    const r = room.round;
+    if (room.mode === "solo") {
+      if (room.variant === "marathon") throw err("En el maratón no hay claqueta: toca una respuesta");
+      if (soloTimeUp(room)) {
+        // Se acabaron los 2 minutos y no había quiz abierto: la partida termina aquí.
+        finishPhase(room);
+        return { buzzed: false, timeUp: true };
+      }
+      if (r.stage !== "open") throw err("Ahora no se puede tocar la claqueta");
+      r.firstBuzzerId = p.id;
+      r.answererRole = "solo";
+      r.answererId = p.id;
+      r.stage = "answer";
+      r.answeredAt = Date.now(); // la gracia del quiz (expireSoloAnswerIfNeeded) corre desde el buzz
+      // Se generan las opciones al abrirse la fase de respuesta, SOLO para la
+      // parte que pregunta la categoría; las correctas quedan guardadas solo
+      // dentro de la sala.
+      const song = MOVIES.find((s) => s.id === r.songId);
+      r.quizParts = soloPartsFor(r.category, r);
+      const built = buildOptions(song, r.quizParts);
+      r.correct = built.correct;
+      r.options = built.options;
+      return { buzzed: true, answererId: p.id };
+    }
+    if (r.stage === "open") {
+      if (p.id !== room.kingId && p.id !== room.challengerId) throw err("Solo los duelistas pueden tocar la claqueta ahora");
+      r.firstBuzzerId = p.id;
+      r.answererRole = "duel";
+    } else if (r.stage === "rival") {
+      const rivalId = p.id === room.kingId || p.id === room.challengerId ? p.id : null;
+      if (!rivalId || p.id === r.firstBuzzerId) throw err("Solo el rival puede robar ahora");
+      r.answererRole = "rival";
+    } else if (r.stage === "bench") {
+      if (!room.queue.includes(p.id)) throw err("Solo la banca puede robar ahora");
+      r.answererRole = "bench";
+    } else {
+      throw err("Ahora no se puede tocar la claqueta");
+    }
+    r.answererId = p.id;
+    r.stage = "answer";
+    return { buzzed: true, answererId: p.id };
+  },
+
+  confirm(room, body) {
+    if (room.phase !== "playing" || !room.round) throw err("No hay película en curso");
+    const r = room.round;
+    if (r.stage !== "answer") throw err("Nadie está respondiendo");
+    const answerer = getPlayer(room, r.answererId);
+    if (!answerer) throw err("Jugador no encontrado");
+
+    if (room.mode === "solo") return confirmSolo(room, body);
+
+    // Autorización del confirmador.
+    if (room.mode === "judge") {
+      if (!isJudge(room, body.token)) throw err("Solo el juez puede calificar");
+    } else {
+      const confirmer = authPlayer(room, body.token);
+      if (!confirmer) throw err("No autorizado");
+      if (confirmer.id === answerer.id) throw err("No te puedes confirmar a ti mismo");
+      if (r.answererRole !== "duel") throw err("En modo sin juez no hay robos que confirmar");
+      if (confirmer.id !== room.kingId && confirmer.id !== room.challengerId) throw err("Solo el otro duelista puede confirmar");
+    }
+
+    const parts = body.parts || {};
+    const awardedBefore = { title: r.awarded.title, artist: r.awarded.artist, decade: r.awarded.decade };
+    let scored = 0;
+    for (const part of PARTS) {
+      if (parts[part] && !r.awarded[part]) {
+        r.awarded[part] = answerer.id;
+        answerer.points++;
+        scored++;
+        if (answerer.id === room.kingId || answerer.id === room.challengerId) {
+          room.duel.duelPoints[answerer.id] = (room.duel.duelPoints[answerer.id] || 0) + 1;
+        }
+      }
+    }
+    // Marcado por partes en el anuncio (v8, nota de Luis: «que te marque
+    // si le atinaste o no»): tras calificar, el anuncio dice qué acertó y
+    // qué falló quien respondió — p. ej. «Ana: ✅ acertó título · ❌ falló
+    // artista» — y se queda leyéndose durante la pausa de «Continuar» en
+    // TODAS las pantallas. Solo cuentan las partes que estaban en juego
+    // para él: una parte ya adjudicada a otro antes de su turno no es ni
+    // acierto ni fallo suyo.
+    const PART_NAMES = { title: "título", artist: "protagonista", decade: "década" };
+    const marks = [];
+    for (const part of PARTS) {
+      if (!awardedBefore[part] && r.awarded[part] === answerer.id) marks.push(`✅ acertó ${PART_NAMES[part]}`);
+      else if (!awardedBefore[part] && !r.awarded[part]) marks.push(`❌ falló ${PART_NAMES[part]}`);
+    }
+    if (marks.length) room.announcement = `${answerer.name}: ${marks.join(" · ")}`;
+    if (checkWin(room)) return { confirmed: true, scored };
+
+    const remaining = PARTS.filter((part) => !r.awarded[part]);
+    if (room.mode === "nojudge") {
+      // Entre dos NO hay robo. PAUSA (v7, nota de Luis): la ronda queda
+      // resuelta en «done» — el que ganó el buzz en verde, el rival en
+      // rojo — pero NO avanza sola: espera el «Continuar» del jugador
+      // verde (acción continueRound). Salvaguardas anti-atoro: el
+      // anfitrión/juez conservan su closeSong de siempre, y también
+      // pueden disparar el mismo continueRound.
+      if (scored === 0) {
+        answerer.points = Math.max(0, answerer.points - 1);
+        if (answerer.id === room.kingId || answerer.id === room.challengerId) {
+          room.duel.duelPoints[answerer.id] = Math.max(0, (room.duel.duelPoints[answerer.id] || 0) - 1);
+        }
+        // El anuncio por partes (v8) ya trae los dos fallos; se le suma
+        // la penalización. Sin marcas (defensivo), el texto de siempre.
+        room.announcement = marks.length ? `${room.announcement} · ¡Pierde 1 punto!` : `¡${answerer.name} apretó y no supo! Pierde 1 punto.`;
+      }
+      r.stage = "done";
+      return { confirmed: true, scored, penalty: scored === 0, awaitingContinue: true };
+    }
+
+    // Modo con juez: se abre la siguiente ventana de robo.
+    if (r.answererRole === "duel") r.stage = remaining.length ? "rival" : "done";
+    else if (r.answererRole === "rival") r.stage = remaining.length ? "bench" : "done";
+    else r.stage = remaining.length ? "bench" : "done";
+    r.answererId = null;
+    r.answererRole = null;
+    return { confirmed: true, scored };
+  },
+
+  // «Continuar» de la pausa de duelos (v7): tras la resolución de la ronda
+  // (stage "done" — calificación del juez o confirmación del rival, robos
+  // incluidos), la siguiente película NO abre sola: la abre el toque del
+  // jugador que ganó el buzz (el de la pantalla verde). Salvaguarda
+  // anti-atoro: el anfitrión y el juez también pueden continuarla por esta
+  // vía (además de su closeSong de siempre). En el modo solo no aplica:
+  // ahí el avance es automático por diseño.
+  continueRound(room, body) {
+    if (room.mode === "solo") throw err("En el modo solo no hay pausa de continuar");
+    if (room.phase !== "playing" || !room.round) throw err("No hay película en curso");
+    const r = room.round;
+    if (r.stage !== "done") throw err("La ronda todavía no se resuelve");
+    const p = authPlayer(room, body.token);
+    const byWinner = Boolean(p) && r.firstBuzzerId != null && p.id === r.firstBuzzerId;
+    if (!byWinner && !isHost(room, body.token) && !isJudge(room, body.token)) {
+      throw err("Solo quien ganó el buzz puede continuar");
+    }
+    endSong(room);
+    return { continued: true };
+  },
+
+  // Quiz Maratón: respuesta DIRECTA a la pregunta viva (sin claqueta ni buzz).
+  // body.choice = el texto tocado; body.timeout = true si se acabaron los
+  // 10 s sin responder (cuesta una vida, como una película muerta);
+  // body.techSkip = true si el audio no se oye (salto técnico: no cuesta
+  // vida ni rompe la racha). body.startedAt identifica la pregunta: si ya
+  // no es la viva (doble toque, panel viejo), la llamada se ignora.
+  answer(room, body) {
+    const p = authPlayer(room, body.token);
+    if (!p) throw err("No autorizado");
+    if (room.mode !== "solo" || room.variant !== "marathon") throw err("Esta sala no es un maratón");
+    if (room.phase !== "playing" || !room.round || !room.marathon) throw err("No hay pregunta en curso");
+    const r = room.round;
+    if (r.stage !== "open") throw err("La pregunta ya se cerró");
+    if (body.startedAt != null && Number(body.startedAt) !== r.startedAt) {
+      return { ignored: true }; // pregunta vieja: ya avanzó
+    }
+    if (body.techSkip) {
+      room.marathon.questionIndex++;
+      startQuestion(room);
+      room.announcement = "⏭️ Película saltada por problema de audio (no cuenta).";
+      return { skipped: true, lives: room.marathon.lives };
+    }
+    if (body.timeout) {
+      const res = loseMarathonLife(room, p, "timeout");
+      return { timeout: true, ...res };
+    }
+    const part = r.askPart;
+    const st = soloStatsFor(room, p);
+    st.attempted++;
+    const ok = typeof body.choice === "string" && r.correct && body.choice === r.correct[part];
+    // Marcado instantáneo (v8): la respuesta correcta viaja en la
+    // respuesta de este answer para que el cliente marque la opción
+    // tocada (✓/✗), resalte la correcta y enseñe «Era: …» en el flash.
+    // Antes de responder, el cliente no la conoce. Se captura ANTES de
+    // avanzar: loseMarathonLife/startQuestion reemplazan la pregunta.
+    const correctAnswer = r.correct ? r.correct[part] : null;
+    if (ok) {
+      p.points += 1; // en el maratón los puntos SON los aciertos
+      st.correctTotal++;
+      st.streak++;
+      room.marathon.questionIndex++;
+      startQuestion(room);
+      return { correct: true, correctAnswer, lives: room.marathon.lives };
+    }
+    const res = loseMarathonLife(room, p, "wrong");
+    return { correct: false, correctAnswer, ...res };
+  },
+
+  closeSong(room, body) {
+    if (!isHost(room, body.token) && !isJudge(room, body.token)) throw err("No autorizado");
+    if (room.phase !== "playing" || !room.round) throw err("No hay película en curso");
+    if (room.mode === "solo" && room.variant === "marathon") {
+      // El maratón no usa closeSong: sus tiempos muertos pasan por la
+      // acción answer (timeout), que es la que descuenta la vida.
+      return { closed: false, marathon: true };
+    }
+    if (room.mode === "solo") {
+      if (room.round.stage === "answer") {
+        // Hay un quiz abierto: no se cierra por aquí; se resuelve al confirmar
+        // (y si el minuto ya expiró, la confirmación cierra la partida).
+        return { closed: false, pendingQuiz: true };
+      }
+      if (soloTimeUp(room)) {
+        // Se acabó el minuto sin quiz abierto: la partida termina. La película
+        // en curso la cortó el reloj de la partida, no un fallo: la racha se
+        // conserva y se reporta al cerrar (reportSoloGame la ofrece entera).
+        finishPhase(room);
+        return { closed: true, finished: true };
+      }
+      if (room.round.stage === "open" && !body.techSkip) {
+        // Película muerta: se acabaron los 10 s sin que nadie apretara; rompe la racha.
+        // Con techSkip (el audio no cargó/sonó) NO hay castigo: ni puntos ni racha.
+        for (const p of room.players) breakStreak(room, p);
+      }
+    }
+    room.round.stage = "done";
+    endSong(room);
+    return { closed: true };
+  },
+};
