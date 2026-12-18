@@ -1,0 +1,374 @@
+/* Movie King — negro puro + onda de sonido azul eléctrico (identidad
+   elegida por Luis, 2026-12-17: el dorado sobre morado «no se le hace
+   moderno»). Fondo negro con la onda de partículas azules (wave-bg.webp)
+   atenuada en la entrada y los modos, y apenas insinuada en la pantalla
+   de juego; tarjetas de cristal oscuro con bordes azulados tenues, texto
+   blanco y UN acento azul eléctrico/cian en degradado. El dorado
+   desapareció por completo de la interfaz (las clases .gold que genera
+   app.js conservan su nombre por contrato, pero pintan en azul).
+   Los nombres de clases son contrato con public/app.js y con las pruebas:
+   no renombrar sin actualizar ambos. */
+:root {
+  --bg: #000;
+  --ink: #020a12;
+  --accent: #31bfff;
+  --accent-hi: #b3ecff;
+  --accent-lo: #0a6cff;
+  --accent-ink: #02131f;
+  --accent-pale: #bfe9ff;
+  --muted: #9db8c8;
+  --line: rgba(120, 200, 255, .20);
+  --glass: linear-gradient(165deg, rgba(110, 190, 255, .08), rgba(3, 10, 20, .50));
+  --accent-grad: linear-gradient(160deg, var(--accent-hi) 0%, var(--accent) 48%, var(--accent-lo) 100%);
+  --shadow-card: 0 18px 42px rgba(0, 0, 0, .55), inset 0 1px 0 rgba(160, 220, 255, .10);
+  --shadow-btn: 0 12px 26px rgba(49, 191, 255, .25), inset 0 1px 0 rgba(255, 255, 255, .45), inset 0 -2px 6px rgba(3, 60, 120, .35);
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+/* scrollbar-gutter: el ancho útil no cambia cuando la barra de scroll
+   aparece/desaparece al crecer el contenido (récords, fases): sin esto la
+   página «brinca» de lado a lado. */
+html { -webkit-text-size-adjust: 100%; scrollbar-gutter: stable; }
+body {
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  color: #fff;
+  min-height: 100vh;
+  background:
+    radial-gradient(1100px 520px at 85% -10%, rgba(49, 191, 255, .07), rgba(49, 191, 255, 0) 60%),
+    radial-gradient(1000px 700px at 50% 115%, rgba(0, 80, 200, .10), rgba(0, 80, 200, 0) 65%),
+    var(--bg);
+  background-attachment: fixed;
+}
+/* La onda azul de partículas (wave-bg.webp) como fondo: capa fija tras
+   todo, atenuada con un velo negro para que el texto mande. En la
+   pantalla de juego (clase in-game en #app) se apaga a un susurro: ahí
+   no debe distraer. La URL lleva ?v= como los demás assets (anti-caché). */
+body::before {
+  content: ""; position: fixed; inset: 0; z-index: -1; pointer-events: none;
+  background:
+    linear-gradient(180deg, rgba(0, 0, 0, .50), rgba(0, 0, 0, .72) 55%, rgba(0, 0, 0, .86)),
+    url("/wave-bg.webp?v=20261217-8") center 22% / cover no-repeat;
+  opacity: .62;
+}
+body:has(#app.in-game)::before { opacity: .13; }
+#app { max-width: 760px; margin: 0 auto; padding: 26px 16px 60px; }
+
+/* Entrada de pantalla: fade/slide suave SOLO al navegar (la clase la pone el
+   cliente cuando cambia la firma de pantalla, no en cada tick del polling). */
+#app.screen-in > * { animation: mk-in .38s cubic-bezier(.22, .8, .32, 1) both; }
+#app.screen-in > *:nth-child(2) { animation-delay: .05s; }
+#app.screen-in > *:nth-child(3) { animation-delay: .1s; }
+#app.screen-in > *:nth-child(4) { animation-delay: .15s; }
+#app.screen-in > *:nth-child(5) { animation-delay: .2s; }
+@keyframes mk-in { from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: translateY(0); } }
+
+h1 { font-size: 3rem; font-weight: 800; text-align: center; letter-spacing: .01em; margin: 20px 0 6px; text-shadow: 0 6px 30px rgba(0, 0, 0, .5); }
+h1 .gold { background: var(--accent-grad); -webkit-background-clip: text; background-clip: text; color: transparent; }
+h2 { font-size: 1.55rem; font-weight: 750; margin: 16px 0 8px; }
+.sub { text-align: center; color: var(--muted); font-size: 1.12rem; letter-spacing: .02em; margin-bottom: 22px; }
+/* Paso 1 del inicio: solo la pregunta, el campo y Continuar (minimalismo). */
+.ask { text-align: center; font-size: 1.5rem; font-weight: 700; margin: 26px 0 14px; }
+/* Paso 2: línea discreta de quién juega, con «cambiar» al paso 1. */
+.who { text-align: center; color: var(--muted); font-size: 1.05rem; margin: 0 0 16px; }
+.who .linkish { font-size: 1.05rem; padding: 2px; }
+/* Sello de versión del cliente, discreto al pie de la pantalla de modos:
+   el teléfono nos dice qué código trae puesto sin abrir herramientas. */
+.version { text-align: center; color: var(--muted); font-size: .8rem; opacity: .65; margin: 16px 0 2px; }
+.card {
+  background: var(--glass);
+  -webkit-backdrop-filter: blur(16px) saturate(150%);
+  backdrop-filter: blur(16px) saturate(150%);
+  border: 1px solid var(--line);
+  border-radius: 24px;
+  padding: 18px;
+  margin: 14px 0;
+  box-shadow: var(--shadow-card);
+}
+label { display: block; font-size: 1.05rem; margin: 14px 0 6px; color: #cfe6f5; }
+input {
+  width: 100%; font-size: 1.4rem; padding: 15px 16px; border-radius: 16px;
+  border: 1.5px solid rgba(255, 255, 255, .16);
+  background: rgba(2, 10, 18, .66); color: #fff; text-transform: uppercase;
+  outline: none; transition: border-color .15s ease, box-shadow .15s ease;
+}
+input.name { text-transform: none; }
+input:focus { border-color: var(--accent); box-shadow: 0 0 0 4px rgba(49, 191, 255, .22); }
+/* Campo resaltado cuando una validación lo marca (p. ej. nombre vacío):
+   el error se VE en el campo, además del banner en pantalla. */
+input.field-error { border-color: rgba(255, 96, 96, .85); box-shadow: 0 0 0 4px rgba(255, 96, 96, .25); }
+button {
+  font-size: 1.25rem; font-weight: 750; border: none; border-radius: 18px;
+  padding: 16px 20px; cursor: pointer; width: 100%; margin-top: 12px;
+  background: var(--accent-grad); color: var(--accent-ink); box-shadow: var(--shadow-btn);
+  transition: transform .12s ease, box-shadow .12s ease, filter .12s ease;
+  -webkit-tap-highlight-color: transparent; touch-action: manipulation;
+}
+button:active { transform: scale(.97); }
+button.secondary {
+  background: linear-gradient(165deg, rgba(255, 255, 255, .10), rgba(255, 255, 255, .045));
+  color: #fff; border: 1px solid var(--line);
+  box-shadow: 0 10px 22px rgba(0, 0, 0, .35), inset 0 1px 0 rgba(255, 255, 255, .14);
+}
+button.purple { background: var(--accent-grad); color: var(--accent-ink); }
+button.green { background: var(--accent-grad); color: var(--accent-ink); }
+button:disabled { opacity: .38; cursor: not-allowed; box-shadow: none; }
+button:disabled:active { transform: none; }
+button.small { width: auto; font-size: 1rem; padding: 9px 14px; margin-top: 6px; }
+button.big-btn {
+  font-size: 1.6rem; font-weight: 800; padding: 24px 20px; border-radius: 24px; margin-top: 16px;
+  letter-spacing: .01em;
+}
+button:focus-visible, input:focus-visible { outline: 2px solid rgba(49, 191, 255, .75); outline-offset: 2px; }
+.share-link { word-break: break-all; color: var(--accent); font-size: 1.05rem; margin: 6px 0 4px; }
+/* min-height: la tarjeta de récords reserva su espacio ANTES de que el
+   fetch resuelva, para que al llenarse no empuje el resto de la pantalla. */
+#records-card { opacity: .92; min-height: 148px; }
+#records-card h2 { font-size: 1.25rem; }
+#records-card p { color: var(--muted); }
+.code {
+  font-size: 3rem; font-weight: 800; letter-spacing: .35em; text-align: center;
+  background: var(--accent-grad); -webkit-background-clip: text; background-clip: text; color: transparent;
+  filter: drop-shadow(0 4px 18px rgba(49, 191, 255, .30));
+}
+.code.small { font-size: 1.7rem; letter-spacing: .2em; }
+.msg { text-align: center; font-size: 1.2rem; margin: 10px 0; min-height: 1.4em; }
+.announce {
+  background: linear-gradient(165deg, rgba(255, 96, 96, .20), rgba(255, 96, 96, .10));
+  -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 138, 138, .5); color: #ffe1e1;
+  border-radius: 16px; padding: 13px; font-size: 1.3rem; font-weight: 650; text-align: center; margin: 12px 0;
+  box-shadow: 0 10px 26px rgba(120, 10, 10, .35), inset 0 1px 0 rgba(255, 255, 255, .14);
+}
+/* El banner de error de la entrada lleva su botón «Reintentar» dentro. */
+#entry-error .announce button { width: auto; margin: 10px auto 0; display: block; padding: 10px 22px; font-size: 1.05rem; }
+
+/* Marcador tipo leaderboard: filas de cristal y el líder destacado en dorado. */
+table { width: 100%; border-collapse: collapse; font-size: 1.12rem; }
+th, td { padding: 10px 8px; text-align: left; border-bottom: 1px solid rgba(255, 255, 255, .07); }
+th { color: var(--muted); font-size: .88rem; font-weight: 700; text-transform: uppercase; letter-spacing: .09em; }
+tbody tr:last-child td, table tr:last-child td { border-bottom: none; }
+tr.leader td {
+  background: linear-gradient(90deg, rgba(49, 191, 255, .20), rgba(49, 191, 255, .04));
+  border-bottom-color: rgba(49, 191, 255, .35);
+}
+tr.leader td:first-child { color: var(--accent); font-weight: 800; border-radius: 12px 0 0 12px; }
+tr.leader td:last-child { border-radius: 0 12px 12px 0; }
+.bar { background: rgba(255, 255, 255, .10); border-radius: 999px; height: 12px; overflow: hidden; min-width: 70px; }
+.bar > div { background: var(--accent-grad); height: 100%; border-radius: 999px; box-shadow: 0 0 10px rgba(49, 191, 255, .45); transition: width .45s ease; }
+.badge { font-size: .85rem; font-weight: 700; padding: 3px 10px; border-radius: 999px; background: rgba(255, 255, 255, .10); border: 1px solid var(--line); white-space: nowrap; }
+.badge.king { background: var(--accent-grad); color: var(--accent-ink); border: none; box-shadow: 0 4px 12px rgba(49, 191, 255, .35); }
+.badge.challenger { background: rgba(174, 233, 255, .14); color: var(--accent-pale); border-color: rgba(174, 233, 255, .35); }
+
+.lyric { font-size: 1.5rem; font-weight: 600; line-height: 1.4; text-align: center; padding: 10px 6px; text-shadow: 0 4px 22px rgba(0, 0, 0, .45); }
+/* aspect-ratio: la caja de la foto queda reservada antes de que la imagen
+   cargue; cuando llega, no empuja nada (era una fuente de «brincos»).
+   max-height en vh: la foto nunca pasa del 30% de la pantalla — la
+   pantalla de juego debe caber en UNA pantalla de teléfono (nota 2). */
+.photo { width: 100%; aspect-ratio: 4 / 3; max-height: 30vh; object-fit: contain; border-radius: 20px; background: #000; border: 1px solid var(--line); box-shadow: 0 16px 36px rgba(0, 0, 0, .5); }
+/* Póster con el título TAPADO (sceneType "poster"): el póster se muestra
+   en su caja natural de retrato (2:3) con zoom centrado 1.6 — que empuja
+   fuera del encuadre el 19% superior e inferior, donde los pósters
+   imprimen título y créditos — y dos bandas con desenfoque
+   (backdrop-filter) del 38% arriba y abajo: solo queda nítida la franja
+   central (aprox. el 41–59% de la altura original), donde vive el arte
+   principal. El título impreso NO se lee y la película se reconoce por
+   su imagen central. Verificado visualmente con la MISMA matemática
+   contra 6 pósters reales del catálogo (El Padrino, Pulp Fiction,
+   Back to the Future, Shawshank, The Dark Knight, Fight Club): en los 6
+   el título quedó ilegible y el arte central reconocible. */
+.poster-wrap { position: relative; width: min(200px, 56vw); aspect-ratio: 2 / 3; margin: 0 auto; overflow: hidden; border-radius: 20px; background: #000; border: 1px solid var(--line); box-shadow: 0 16px 36px rgba(0, 0, 0, .5); }
+.poster-img { width: 100%; height: 100%; max-height: none; aspect-ratio: auto; object-fit: cover; transform: scale(1.6); border: none; border-radius: 0; box-shadow: none; }
+.poster-band { position: absolute; left: 0; right: 0; height: 38%; z-index: 2; pointer-events: none; background: rgba(0, 0, 0, .20); -webkit-backdrop-filter: blur(16px) brightness(.7); backdrop-filter: blur(16px) brightness(.7); }
+.poster-band.top { top: 0; }
+.poster-band.bottom { bottom: 0; }
+.challenge-mini .poster-wrap { width: min(120px, 34vw); }
+.cat { text-align: center; font-size: 1.28rem; color: var(--accent); font-weight: 800; letter-spacing: .14em; text-shadow: 0 0 18px rgba(49, 191, 255, .35); }
+.instr { text-align: center; font-size: 1.35rem; margin: 6px 0; }
+/* (El reloj gigante en flujo, .big-timer, desapareció en la v7: el reloj
+   de los 2 minutos vive SOLO en el HUD fijo de la esquina superior
+   derecha. En flujo duplicaba al HUD y empujaba el disco fuera de la
+   pantalla del teléfono.) */
+.mypoints { text-align: center; margin: 8px 0; }
+.mypoints .num {
+  font-size: 3rem; font-weight: 800; line-height: 1;
+  background: var(--accent-grad); -webkit-background-clip: text; background-clip: text; color: transparent;
+  filter: drop-shadow(0 4px 18px rgba(49, 191, 255, .28));
+}
+.mypoints .lbl { font-size: 1.2rem; color: #cfe6f5; }
+
+/* Corona chistosa de la pantalla final: emoji enorme y el título en
+   grande con el degradado de acento, junto al resultado de la partida. */
+.crown-emoji { font-size: 3.4rem; line-height: 1.15; }
+.crown-title {
+  font-size: 2rem; font-weight: 800; line-height: 1.2; margin: 2px 0 4px;
+  background: var(--accent-grad); -webkit-background-clip: text; background-clip: text; color: transparent;
+  filter: drop-shadow(0 4px 18px rgba(49, 191, 255, .30));
+}
+
+/* Claqueta de cine = buzzer (Movie King): un rectángulo oscuro con la
+   banda superior de rayas diagonales clásica de la claqueta; mientras la
+   ronda está abierta, la banda hace «clap» (se levanta y cae) en un ciclo
+   tranquilo. La etiqueta central lleva el nombre del jugador, siempre
+   derecha y legible. La clase se sigue llamando .disc por contrato con
+   app.js y con las pruebas: solo cambia el disfraz. */
+.disc-wrap { display: flex; justify-content: center; margin: 10px 0; }
+.disc {
+  width: min(170px, 48vw); aspect-ratio: 4 / 3; border-radius: 14px; border: none; cursor: pointer;
+  position: relative; overflow: hidden; padding: 0;
+  display: flex; align-items: center; justify-content: center;
+  background:
+    radial-gradient(120% 90% at 30% 20%, rgba(255, 255, 255, .10), rgba(255, 255, 255, 0) 55%),
+    linear-gradient(165deg, #232a33 0%, #12161c 58%, #0a0d11 100%);
+  box-shadow: 0 26px 54px rgba(0, 0, 0, .65), inset 0 0 0 1px rgba(255, 255, 255, .10), inset 0 -18px 34px rgba(0, 0, 0, .55);
+  transition: transform .12s ease, box-shadow .2s ease;
+}
+.disc::before {
+  content: ""; position: absolute; top: 0; left: 0; right: 0; height: 27%; pointer-events: none;
+  background: repeating-linear-gradient(45deg, #eef7ff 0 14px, #0b1622 14px 28px);
+  border-bottom: 3px solid rgba(0, 0, 0, .65);
+  box-shadow: 0 3px 8px rgba(0, 0, 0, .45);
+  transform-origin: 4% 100%;
+}
+.disc.spinning::before { animation: clap 1.6s ease-in-out infinite; }
+.disc .label {
+  position: relative; z-index: 1; top: 9%; max-width: 78%;
+  background: radial-gradient(circle at 34% 28%, var(--accent-hi), var(--accent) 56%, var(--accent-lo));
+  color: var(--accent-ink); border-radius: 10px;
+  box-shadow: inset 0 0 0 2px rgba(2, 60, 110, .38), inset 0 -6px 14px rgba(2, 60, 110, .30), 0 5px 16px rgba(0, 0, 0, .5);
+  display: flex; align-items: center; justify-content: center; text-align: center;
+  font-size: 1.18rem; font-weight: 800; line-height: 1.15; padding: 10px 14px;
+}
+.disc.gold { box-shadow: 0 26px 54px rgba(0, 0, 0, .65), 0 0 44px rgba(49, 191, 255, .28), inset 0 0 0 1px rgba(49, 191, 255, .35), inset 0 -18px 34px rgba(0, 0, 0, .55); }
+.disc.gold .label { background: radial-gradient(circle at 34% 28%, #eafcff, var(--accent) 52%, #0a6cff); }
+.disc.green .label { background: radial-gradient(circle at 34% 28%, #f2feff, var(--accent-pale) 58%, #7fd4ff); }
+.disc:disabled { opacity: .45; cursor: not-allowed; filter: saturate(.55); }
+.disc:disabled:active { transform: none; }
+.disc:not(:disabled):active { transform: scale(.965); }
+/* Claqueta en miniatura con el quiz abierto: el panel de preguntas manda
+   y la pantalla de juego cabe sin scroll (nota 2). */
+.disc.mini { width: min(104px, 30vw); }
+.disc.mini .label { font-size: .78rem; padding: 4px 8px; }
+@keyframes clap { 0% { transform: rotate(-17deg); } 14% { transform: rotate(0deg); } 55% { transform: rotate(0deg); } 72% { transform: rotate(-17deg); } 86% { transform: rotate(0deg); } 100% { transform: rotate(0deg); } }
+
+/* HUD fijo (nota 2, precisión de Luis): el contador general SIEMPRE arriba
+   a la derecha y los puntos propios SIEMPRE abajo a la izquierda, también
+   con el quiz abierto y aunque la página tuviera scroll. Pastillas chicas
+   que no estorban: pointer-events none — ningún toque pasa por ellas. */
+.hud {
+  position: fixed; z-index: 60; pointer-events: none;
+  font-size: .95rem; font-weight: 750; line-height: 1.25;
+  padding: 6px 12px; border-radius: 999px;
+  background: rgba(2, 10, 18, .88); border: 1px solid var(--line);
+  -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px);
+  color: #fff; font-variant-numeric: tabular-nums;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, .4);
+}
+.hud-tr { top: calc(8px + env(safe-area-inset-top)); right: 10px; }
+.hud-bl { bottom: calc(10px + env(safe-area-inset-bottom)); left: 10px; }
+
+/* Pantalla de juego compacta (clase in-game que pone el cliente al jugar):
+   cabecera y márgenes encogidos para que reto + disco + puntos + relojes
+   quepan a la vez en una pantalla de teléfono, sin subir ni bajar. El
+   contenedor se ajusta al viewport DINÁMICO (100dvh) con el safe-area
+   superior: la barra del navegador nunca tapa la tarjeta del reto (v7). */
+#app.in-game { padding-top: calc(8px + env(safe-area-inset-top)); min-height: 100dvh; }
+.in-game h1 { font-size: 1.55rem; margin: 2px 0; }
+.in-game .sub { margin-bottom: 4px; font-size: 1rem; }
+.in-game .code { font-size: 1.8rem; }
+.in-game .judge-line { display: none; }
+.in-game .card { margin: 10px 0; padding: 14px; }
+.in-game .part-btns { gap: 8px; }
+.in-game .part-btn { padding: 12px 14px; font-size: 1.12rem; }
+/* Cabecera mínima en partida de la pantalla principal (v7): la sala en
+   una línea chica, nada de título gigante ni código en letras enormes. */
+.room-line { text-align: center; color: var(--muted); font-size: .95rem; font-weight: 650; letter-spacing: .05em; margin: 2px 0 4px; }
+/* Reto en miniatura al responder (stage answer): manda el quiz y la pila
+   completa cabe en una pantalla de teléfono (v7). */
+.challenge-mini .photo { max-height: 14vh; }
+.challenge-mini .lyric { font-size: 1.05rem; padding: 4px 2px; }
+.challenge-mini .instr { font-size: 1.05rem; margin: 2px 0; }
+.challenge-mini .cat { font-size: 1.05rem; }
+
+/* Buzz verde/rojo (v7): marco luminoso FIJO a pantalla completa + banner.
+   El que ganó el buzz se baña en verde (con un flash al registrarse) y
+   los demás en rojo, sostenido mientras la ronda se resuelve y durante
+   la pausa de «Continuar». El marco no estorba ningún toque. */
+.buzz-glow { position: fixed; inset: 0; z-index: 55; pointer-events: none; }
+.buzz-glow.buzz-win { box-shadow: inset 0 0 0 4px rgba(46, 230, 120, .9), inset 0 0 64px rgba(46, 230, 120, .35); animation: buzz-flash .45s ease-out 2; }
+.buzz-glow.buzz-lose { box-shadow: inset 0 0 0 4px rgba(255, 70, 70, .85), inset 0 0 64px rgba(255, 70, 70, .30); }
+@keyframes buzz-flash {
+  0% { box-shadow: inset 0 0 0 12px rgba(46, 230, 120, 1), inset 0 0 130px rgba(46, 230, 120, .65); }
+  100% { box-shadow: inset 0 0 0 4px rgba(46, 230, 120, .9), inset 0 0 64px rgba(46, 230, 120, .35); }
+}
+.buzz-banner { text-align: center; font-size: 1.25rem; font-weight: 800; border-radius: 16px; padding: 10px 12px; margin: 10px 0; }
+.buzz-banner.buzz-win { background: rgba(16, 84, 42, .55); border: 1px solid rgba(46, 230, 120, .8); color: #c9ffe0; }
+.buzz-banner.buzz-lose { background: rgba(110, 20, 20, .55); border: 1px solid rgba(255, 90, 90, .8); color: #ffd9d9; }
+.disc.buzz-win { box-shadow: 0 0 0 4px rgba(46, 230, 120, .95), 0 0 54px rgba(46, 230, 120, .55), inset 0 0 0 1px rgba(46, 230, 120, .5), inset 0 0 70px rgba(0, 0, 0, .85); }
+.disc.buzz-lose { box-shadow: 0 0 0 4px rgba(255, 70, 70, .9), 0 0 54px rgba(255, 70, 70, .45), inset 0 0 0 1px rgba(255, 70, 70, .5), inset 0 0 70px rgba(0, 0, 0, .85); }
+
+/* Flash de calificación (v8): el marcado instantáneo del modo solo
+   (timed y maratón) — «que te marque si le atinaste o no, algo rápido».
+   Capa FIJA a pantalla completa, centrada, con pointer-events: none:
+   no bloquea ningún toque (el disco de la ronda siguiente, que ya está
+   abierta debajo, responde a través de ella), no empuja contenido y no
+   crea scroll (regla de la v7). Vacía no se ve ni ocupa: display none.
+   El cliente la llena por ~1.4 s con el quiz recién respondido: la
+   opción elegida ✓ verde o ✗ roja y la correcta resaltada. */
+#grade-flash {
+  position: fixed; inset: 0; z-index: 70; pointer-events: none;
+  display: flex; align-items: center; justify-content: center; padding: 18px;
+}
+#grade-flash:empty { display: none; }
+.gf-card {
+  width: 100%; max-width: 520px; text-align: center;
+  background: linear-gradient(165deg, rgba(10, 26, 40, .96), rgba(2, 8, 16, .97));
+  border: 1px solid var(--line); border-radius: 24px; padding: 20px 18px 16px;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, .7), inset 0 1px 0 rgba(160, 220, 255, .12);
+  animation: gf-pop .16s ease-out;
+}
+@keyframes gf-pop { from { opacity: 0; transform: scale(.92); } to { opacity: 1; transform: scale(1); } }
+.gf-head { font-size: 2.1rem; font-weight: 800; line-height: 1.15; }
+.gf-head.ok { color: #3ce882; }
+.gf-head.bad { color: #ff6b6b; }
+.gf-sub { font-size: 1.3rem; font-weight: 700; margin: 2px 0 6px; }
+.gf-label { font-size: 1.05rem; font-weight: 750; color: var(--accent); margin: 10px 0 0; letter-spacing: .02em; }
+.gf-opts { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin-top: 7px; }
+.gf-opt {
+  padding: 9px 13px; border-radius: 999px; font-size: 1.02rem; font-weight: 650;
+  border: 1.5px solid rgba(255, 255, 255, .16); background: rgba(2, 10, 18, .66); color: #fff;
+}
+.gf-opt.dim { opacity: .45; }
+.gf-opt.ok { border-color: rgba(46, 230, 120, .95); background: rgba(16, 84, 42, .60); color: #c9ffe0; }
+.gf-opt.bad { border-color: rgba(255, 90, 90, .95); background: rgba(110, 20, 20, .60); color: #ffd9d9; }
+.gf-opt.era { border-color: rgba(46, 230, 120, .95); background: rgba(16, 84, 42, .30); color: #c9ffe0; box-shadow: 0 0 0 3px rgba(46, 230, 120, .28); }
+.gf-era { margin-top: 5px; font-size: 1.12rem; color: #c9ffe0; }
+
+.part-btns { display: grid; gap: 10px; margin-top: 10px; }
+.part-btn {
+  background: rgba(2, 10, 18, .55); color: #fff;
+  border: 1.5px solid rgba(255, 255, 255, .16);
+  box-shadow: 0 8px 18px rgba(0, 0, 0, .30), inset 0 1px 0 rgba(255, 255, 255, .08);
+}
+.part-btn.on { background: var(--accent-grad); color: var(--accent-ink); border-color: rgba(174, 233, 255, .8); box-shadow: var(--shadow-btn); }
+.quiz-label { font-size: 1.22rem; font-weight: 750; color: var(--accent); margin: 18px 0 2px; letter-spacing: .02em; }
+.opt { margin-top: 0; text-align: left; }
+.answers { font-size: 1.38rem; line-height: 1.6; text-align: center; }
+.hidden { display: none; }
+.linkish { background: none; box-shadow: none; color: var(--muted); font-size: 1rem; font-weight: 600; text-decoration: underline; width: auto; padding: 6px; }
+.linkish:active { transform: none; }
+.center { text-align: center; }
+ol.steps { font-size: 1.2rem; line-height: 1.7; padding-left: 22px; }
+
+@media (max-width: 480px) {
+  #app { padding: 20px 14px 52px; }
+  h1 { font-size: 2.45rem; }
+  .lyric { font-size: 1.35rem; }
+  .card { padding: 20px; border-radius: 22px; }
+  button.big-btn { font-size: 1.45rem; padding: 22px 18px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .disc.spinning::before { animation: none; }
+  .buzz-glow.buzz-win { animation: none; }
+  .gf-card { animation: none; }
+  #app.screen-in > * { animation: none; }
+  button, input, .bar > div { transition: none; }
+}
