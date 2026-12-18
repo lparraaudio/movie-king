@@ -1,0 +1,1 @@
+{"description":"Movie King - juego de películas multijugador (Cloudflare Workers + Durable Objects)","name":"movie-king","private":true,"scripts":{"deploy":"wrangler deploy","dev":"wrangler dev","test":"node test/smoke.mjs"},"type":"module","version":"1.0.0","devDependencies":{"wrangler":"^4.173.1"}}
